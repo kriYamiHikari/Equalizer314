@@ -143,6 +143,7 @@ class DynamicsProcessingManager {
     @Volatile private var controlRetryCount = 0
 
     /** [rightEq] null puts [eq] on both channels; pass it to keep a rebuild per-channel. */
+    @Synchronized
     fun start(eq: ParametricEqualizer, rightEq: ParametricEqualizer? = null) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
             Log.e(TAG, "DynamicsProcessing requires API 28+")
@@ -203,7 +204,9 @@ class DynamicsProcessingManager {
             lastRightEq = if (rightEq !== eq) rightEq else null
             // Set BEFORE the band write below — it picks the conversion path from currentInterleave.
             currentInterleave = useInterleave
-            dynamicsProcessing = DynamicsProcessing(Int.MAX_VALUE, 0, config).apply {
+            val effect = DynamicsProcessing(Int.MAX_VALUE, 0, config)
+            dynamicsProcessing = effect
+            effect.apply {
                 // Stage order: limiter → MBC → pre-EQ → enable (never process default bands).
 
                 // Limiter for clipping protection
@@ -217,7 +220,9 @@ class DynamicsProcessingManager {
 
                 // Apply response inline, then enable — never process default bands.
                 applyParametricResponse(this, eq, rightEq ?: eq, sync = true)
-                enabled = true
+                check(setEnabled(true) == android.media.audiofx.AudioEffect.SUCCESS && enabled) {
+                    "Could not enable session-0 DynamicsProcessing"
+                }
 
                 // Detect when another app disables/overrides our DP and re-attach
                 setEnableStatusListener(android.media.audiofx.AudioEffect.OnEnableStatusChangeListener { _, enabled ->
@@ -245,13 +250,15 @@ class DynamicsProcessingManager {
                     "(requested ${effectiveFrameMs}ms) " +
                     "preEqBands=${actual?.preEqBandCount} (requested $bandCount) " +
                     "postEqBands=${actual?.postEqBandCount} (interleave=$useInterleave) " +
-                    "converter: fs=${ParametricToDpConverter.deviceSampleRateHz}Hz")
+                    "effectId=${effect.id} firstPreEqDb=${actual?.getPreEqBandByChannelIndex(0, 0)?.gain} " +
+                    "inputGainDb=${actual?.getInputGainByChannelIndex(0)} converter: fs=${ParametricToDpConverter.deviceSampleRateHz}Hz")
             } catch (e: Exception) {
                 Log.w(TAG, "DP config readback failed: ${e.message}")
             }
             return true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start DynamicsProcessing ($bandCount bands)", e)
+            dynamicsProcessing?.release()
             dynamicsProcessing = null
             isActive = false
             return false
@@ -294,17 +301,39 @@ class DynamicsProcessingManager {
     }
 
     /** Re-send the live curve, input gains and limiter to the same effect (no rebuild); false when not ours or not running (issue #109). */
+    @Synchronized
     fun rewriteInPlace(): Boolean {
         val dp = dynamicsProcessing ?: return false
         val eq = lastEq ?: return false
         if (!isActive) return false
-        try { if (!dp.hasControl()) return false } catch (_: Throwable) { return false }
-        applyParametricResponse(dp, eq, lastRightEq ?: eq)
-        updateLimiter()
-        return true
+        return try {
+            if (!dp.hasControl()) return false
+            // Recovery must finish the complete band write before publishing the enabled state.
+            applyParametricResponse(dp, eq, lastRightEq ?: eq, sync = true)
+            updateLimiter()
+            dp.enabled = true
+            dp.enabled
+        } catch (e: Throwable) {
+            Log.w(TAG, "in-place playback recovery failed", e)
+            false
+        }
+    }
+
+    /** Rewrite the live effect after a player pause/resume or AudioTrack recreation; rebuild on any control/write failure. */
+    @Synchronized
+    fun recoverAfterPlaybackChange(): Boolean {
+        if (!isActive) return false
+        if (rewriteInPlace()) return true
+        val eq = lastEq ?: return false
+        val rEq = lastRightEq
+        Log.w(TAG, "Playback changed and in-place recovery failed - rebuilding DynamicsProcessing")
+        stop()
+        start(eq, rEq)
+        return isActive
     }
 
     /** Power-cycle-equivalent recreate on the current output with the last EQ; caller re-applies MBC / bypass. */
+    @Synchronized
     fun reattachActive(): Boolean {
         if (!isActive) return false
         val eq = lastEq ?: return false
@@ -386,6 +415,7 @@ class DynamicsProcessingManager {
             try {
                 // Without control every setter silently no-ops — skip; reclaim recreates later.
                 if (!dp.hasControl()) {
+                    check(!sync) { "Lost control during synchronous EQ configuration" }
                     Log.w(TAG, "DP lost control — band write skipped, scheduling retry")
                     scheduleControlRetry()
                     return@Runnable
@@ -394,6 +424,7 @@ class DynamicsProcessingManager {
                 writeConverted(dp, l, r, same, ov, freeze, hold, autoGain, bypassed, useInterleave)
                 lastWriteAtMs = android.os.SystemClock.uptimeMillis()
             } catch (e: Exception) {
+                if (sync) throw e
                 Log.e(TAG, "DP band write failed", e)
             } finally {
                 if (pendingApply === self) pendingApply = null
@@ -735,6 +766,7 @@ class DynamicsProcessingManager {
         workerHandler.post(job)
     }
 
+    @Synchronized
     fun stop() {
         // Drain queued band writes before teardown — else they hit a released handle.
         pendingApply?.let { workerHandler.removeCallbacks(it) }

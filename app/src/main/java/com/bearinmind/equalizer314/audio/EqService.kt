@@ -114,6 +114,8 @@ class EqService : Service() {
         /** Longer than any real system sound; a player past this is stuck (issues #99/#130). */
         private const val SYSTEM_SOUND_MAX_MS = 10_000L
         private val PIID_REGEX = Regex("""piid:(\d+)""")
+        private val PLAYER_STATE_REGEX = Regex("""(?:state|playerState)[:=]\s*([A-Za-z0-9_]+)""")
+        private val INACTIVE_PLAYER_STATES = setOf("paused", "stopped", "idle", "released")
         /** Music-like usages whose start re-sends the EQ settings (issue #109). */
         private val MEDIA_USAGES = setOf(
             AudioAttributes.USAGE_MEDIA,
@@ -264,6 +266,25 @@ class EqService : Service() {
 
     // ---- Session-0 control watchdog: OEM policies silently drop the effect with no listener firing — event hooks + 5s backstop re-verify ----
     private val watchdogHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val playbackStatePoll = object : Runnable {
+        private var lastPollMs = 0L
+        override fun run() {
+            val now = android.os.SystemClock.uptimeMillis()
+            val afterGap = lastPollMs != 0L && now - lastPollMs > watchdogIntervalMs
+            lastPollMs = now
+            try {
+                if (globalRecoveryEnabled()) {
+                    val configs = getSystemService(AudioManager::class.java)
+                        ?.activePlaybackConfigurations.orEmpty()
+                    observeMediaPlaybackStates(configs, afterGap)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Media playback state poll failed", e)
+            } finally {
+                watchdogHandler.postDelayed(this, 750L)
+            }
+        }
+    }
     private val watchdogIntervalMs = 5_000L
     private val watchdogTick = object : Runnable {
         override fun run() {
@@ -308,7 +329,8 @@ class EqService : Service() {
     /** Bypasses the global DP while a [BYPASS_USAGES] stream plays; re-enable is a single setEnabled. */
     private val systemSoundCallback = object : AudioManager.AudioPlaybackCallback() {
         override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
-            applySystemSoundBypass(configs ?: emptyList())
+            val snapshot = configs.orEmpty()
+            applySystemSoundBypass(snapshot)
             // API 33+: report the actual routed device (output-switcher moves fire no device callbacks).
             feedRoutedDeviceFromPlayback()
             // OEMs drop the session-0 effect on playback changes; breaks can land late — re-check thrice (issue #82).
@@ -316,51 +338,64 @@ class EqService : Service() {
             watchdogHandler.postDelayed(playbackSettleVerify, 300)
             watchdogHandler.postDelayed(playbackSettleVerify, 1200)
             watchdogHandler.postDelayed(playbackSettleVerify, 2500)
-            // Some ROMs keep the effect "healthy" but drop its settings across pause/stop: re-send them when music starts again (issue #109).
-            val mediaNow = configs.orEmpty().any { it.audioAttributes.usage in MEDIA_USAGES }
-            if (mediaNow && !mediaPlaying) {
-                watchdogHandler.removeCallbacks(mediaStartRewrite)
-                watchdogHandler.postDelayed(mediaStartRewrite, 500)
-                watchdogHandler.postDelayed(mediaStartRewrite, 2000)
-            }
-            mediaPlaying = mediaNow
+            observeMediaPlaybackStates(snapshot)
         }
     }
 
     private val playbackSettleVerify = Runnable { verifyAndReclaimGlobalDp() }
+    private var activeMediaPlayers = emptySet<String>()
+    private var currentPlayingPackages: Set<String> = emptySet()
+    private var lastMediaRecoveryMs = 0L
+    private var retryMediaRecovery = false
 
-    private var mediaPlaying = false
-    private val mediaStartRewrite = Runnable {
-        val p = EqPreferencesManager(this)
-        if (p.usesSessionProcessing() || !p.getPowerState() || !dynamicsManager.isActive) return@Runnable
-        if (dynamicsManager.rewriteInPlace()) {
-            applyPersistedMbcConfig()
-            Log.d(TAG, "Music started — EQ settings re-sent in place (issue #109)")
+    private fun activeMediaKeys(configs: List<AudioPlaybackConfiguration>): Set<String> =
+        configs.filter { it.audioAttributes.usage in MEDIA_USAGES &&
+            playerStateKey(it).lowercase() !in INACTIVE_PLAYER_STATES }
+            .mapTo(mutableSetOf()) { playerKey(it) }
+
+    private fun observeMediaPlaybackStates(configs: List<AudioPlaybackConfiguration>, afterGap: Boolean = false) {
+        val playing = activeMediaKeys(configs)
+        val newPlayer = playing.any { it !in activeMediaPlayers }
+        activeMediaPlayers = playing
+        if (newPlayer || (afterGap && playing.isNotEmpty())) {
+            scheduleMediaRecovery(if (afterGap) "service resumed" else "media started")
         }
     }
 
-    private var lastPlayingPackages: Set<String> = emptySet()
-    /** Latest playing set from the listener (every snapshot, empty included) — app-binding re-evaluation input. */
-    private var currentPlayingPackages: Set<String> = emptySet()
-    private var lastForcedReattachMs = 0L
-
-    /** A new playing app can strand the chain while health reads green — reattach unconditionally (issue #47). */
-    private fun onPlayingPackagesChanged(playingNow: Set<String>) {
-        if (playingNow.isEmpty()) return
-        val appChanged = lastPlayingPackages.isNotEmpty() && playingNow.any { it !in lastPlayingPackages }
-        lastPlayingPackages = playingNow
-        if (!appChanged) return
+    private fun globalRecoveryEnabled(): Boolean {
         val prefs = EqPreferencesManager(this)
-        if (prefs.usesSessionProcessing()) return
-        if (!prefs.getPowerState()) return
-        if (!dynamicsManager.isActive) return
-        val now = System.currentTimeMillis()
-        if (now - lastForcedReattachMs < 3000) return
-        lastForcedReattachMs = now
-        if (dynamicsManager.reattachActive()) {
-            applyPersistedMbcConfig()
-            syncSystemSoundBypassFromCurrent()
-            Log.d(TAG, "Playing app changed — proactive DP reattach")
+        return !disabledByDevice && !prefs.usesSessionProcessing() && prefs.getPowerState()
+    }
+
+    private fun scheduleMediaRecovery(reason: String) {
+        if (!globalRecoveryEnabled()) return
+        retryMediaRecovery = true
+        watchdogHandler.removeCallbacks(mediaStartRewrite)
+        watchdogHandler.postDelayed(mediaStartRewrite, 500L)
+        Log.d(TAG, "Scheduled global EQ recovery ($reason)")
+    }
+
+    private val mediaStartRewrite = object : Runnable {
+        override fun run() {
+            if (!globalRecoveryEnabled()) return
+            val audio = getSystemService(AudioManager::class.java) ?: return
+            if (activeMediaKeys(audio.activePlaybackConfigurations).isEmpty() && !audio.isMusicActive) return
+            // Recreate on the playing output even if the old handle still reports control.
+            val recovered = if (!dynamicsManager.isActive) {
+                startGlobalDpFromPrefs(announceStarted = false)
+            } else if (dynamicsManager.reattachActive()) {
+                applyPersistedMbcConfig()
+                syncSystemSoundBypassFromCurrent()
+                true
+            } else false
+            if (recovered) {
+                lastMediaRecoveryMs = android.os.SystemClock.uptimeMillis()
+                Log.i(TAG, "Global EQ reattached during playback")
+            } else if (retryMediaRecovery) {
+                retryMediaRecovery = false
+                watchdogHandler.postDelayed(this, 2000L)
+                Log.w(TAG, "Global EQ reattach failed, retrying")
+            }
         }
     }
 
@@ -373,6 +408,10 @@ class EqService : Service() {
     /** Stable per-player key: the piid in toString() (its getter is a system API); attributes as a fallback. */
     private fun playerKey(c: AudioPlaybackConfiguration): String =
         PIID_REGEX.find(c.toString())?.groupValues?.get(1) ?: c.audioAttributes.toString()
+
+    /** Public player-state access is hidden on some SDKs; retain the state exposed by the diagnostic string. */
+    private fun playerStateKey(c: AudioPlaybackConfiguration): String =
+        PLAYER_STATE_REGEX.find(c.toString())?.groupValues?.get(1) ?: "unknown"
 
     /** Drive the bypass flag from active playback usages (pref-gated), then re-derive the curve state. */
     private fun applySystemSoundBypass(configs: List<AudioPlaybackConfiguration>) {
@@ -611,6 +650,7 @@ class EqService : Service() {
         // Register unconditionally — needs no permission, short-circuits when DP is off.
         getSystemService(AudioManager::class.java)
             ?.registerAudioPlaybackCallback(systemSoundCallback, null)
+        watchdogHandler.postDelayed(playbackStatePoll, 750L)
 
         // Device auto-switching lives here so it works with MainActivity closed.
         val eqPrefs = EqPreferencesManager(this)
@@ -658,7 +698,7 @@ class EqService : Service() {
 
     /** startForeground that survives FGS refusal (Android 14+ boot path): stopSelf cleanly, rely on the app-open fallback. */
     /** Start the global DP from the persisted EQ/MBC/limiter state (AUTO_START and the Disable-EQ resume); true when it runs. */
-    private fun startGlobalDpFromPrefs(): Boolean {
+    private fun startGlobalDpFromPrefs(announceStarted: Boolean = true): Boolean {
         val eq = loadPersistedParametricEq()
         if (eq != null) {
             val p = EqPreferencesManager(this)
@@ -695,8 +735,10 @@ class EqService : Service() {
                 applyPersistedMbcConfig()
                 reapplyCurrentDeviceBinding()
                 if (dynamicsManager.isActive) {
-                    showDpStateToast(started = true)
-                    sendBroadcast(Intent(ACTION_EQ_STARTED).setPackage(packageName))
+                    if (announceStarted) {
+                        showDpStateToast(started = true)
+                        sendBroadcast(Intent(ACTION_EQ_STARTED).setPackage(packageName))
+                    }
                 }
                 updateNotification()
                 // Re-attach reverb for the active routing mode (global → session 0).
@@ -1014,7 +1056,11 @@ class EqService : Service() {
                     }
                 }
                 sessionEffects?.observeDetectedPlayback(detected, playingNow)
-                onPlayingPackagesChanged(playingNow)
+                // A MediaSession may be the only visible signal, or may report the same start late.
+                if (playingNow.any { it !in currentPlayingPackages } &&
+                    android.os.SystemClock.uptimeMillis() - lastMediaRecoveryMs > 3000L) {
+                    scheduleMediaRecovery("media session playing")
+                }
                 currentPlayingPackages = playingNow
                 // App bindings in System-wide mode: a playing bound app drives (or bypasses) the global DP.
                 if (routeCoordinator?.onPlayingAppsChanged(playingNow) == true) {
@@ -1308,6 +1354,8 @@ class EqService : Service() {
             sessionUpdateThread.value.quitSafely()
         }
         stopWatchdog()
+        watchdogHandler.removeCallbacks(playbackSettleVerify)
+        watchdogHandler.removeCallbacks(playbackStatePoll)
         watchdogHandler.removeCallbacks(systemSoundRecheck)
         watchdogHandler.removeCallbacks(mediaStartRewrite)
         try { unregisterReceiver(volumeReceiver) } catch (_: Exception) {}

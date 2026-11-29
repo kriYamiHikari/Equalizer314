@@ -371,7 +371,9 @@ class EqService : Service() {
         if (!globalRecoveryEnabled()) return
         retryMediaRecovery = true
         watchdogHandler.removeCallbacks(mediaStartRewrite)
-        watchdogHandler.postDelayed(mediaStartRewrite, 500L)
+        // Reattach as soon as the playback callback arrives. The existing retry below
+        // still covers a callback that races the output-route transition.
+        watchdogHandler.post(mediaStartRewrite)
         Log.d(TAG, "Scheduled global EQ recovery ($reason)")
     }
 

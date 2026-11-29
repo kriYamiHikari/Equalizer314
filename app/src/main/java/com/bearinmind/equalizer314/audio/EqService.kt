@@ -355,10 +355,17 @@ class EqService : Service() {
 
     private fun observeMediaPlaybackStates(configs: List<AudioPlaybackConfiguration>, afterGap: Boolean = false) {
         val playing = activeMediaKeys(configs)
-        val newPlayer = playing.any { it !in activeMediaPlayers }
+        val playbackStarted = activeMediaPlayers.isEmpty() && playing.isNotEmpty()
+        val playerSetReplaced = activeMediaPlayers.isNotEmpty() && playing.isNotEmpty() &&
+            activeMediaPlayers.intersect(playing).isEmpty()
         activeMediaPlayers = playing
-        if (newPlayer || (afterGap && playing.isNotEmpty())) {
-            scheduleMediaRecovery(if (afterGap) "service resumed" else "media started")
+        if (playbackStarted || playerSetReplaced || (afterGap && playing.isNotEmpty())) {
+            val reason = when {
+                afterGap -> "service resumed"
+                playerSetReplaced -> "media players replaced"
+                else -> "media started"
+            }
+            scheduleMediaRecovery(reason)
         }
     }
 
@@ -1059,7 +1066,8 @@ class EqService : Service() {
                 }
                 sessionEffects?.observeDetectedPlayback(detected, playingNow)
                 // A MediaSession may be the only visible signal, or may report the same start late.
-                if (playingNow.any { it !in currentPlayingPackages } &&
+                if (currentPlayingPackages.isEmpty() && playingNow.isNotEmpty() &&
+                    activeMediaPlayers.isEmpty() &&
                     android.os.SystemClock.uptimeMillis() - lastMediaRecoveryMs > 3000L) {
                     scheduleMediaRecovery("media session playing")
                 }
